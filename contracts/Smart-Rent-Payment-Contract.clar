@@ -8,8 +8,14 @@
 (define-constant err-insufficient-payment (err u106))
 (define-constant err-property-occupied (err u107))
 
+(define-constant err-maintenance-not-found (err u108))
+(define-constant err-invalid-priority (err u109))
+(define-constant err-invalid-status (err u110))
+
 (define-data-var next-property-id uint u1)
 (define-data-var next-payment-id uint u1)
+
+(define-data-var next-maintenance-id uint u1)
 
 (define-map properties
   { property-id: uint }
@@ -322,4 +328,82 @@
 
 (define-read-only (get-payment-count)
   (- (var-get next-payment-id) u1)
+)
+
+
+(define-map maintenance-requests
+  { maintenance-id: uint }
+  {
+    property-id: uint,
+    tenant: principal,
+    landlord: principal,
+    description: (string-ascii 500),
+    priority: uint,
+    status: uint,
+    created-at: uint,
+    updated-at: uint,
+    completed-at: uint
+  }
+)
+
+(define-public (submit-maintenance-request (property-id uint) (description (string-ascii 500)) (priority uint))
+  (let
+    (
+      (property (unwrap! (map-get? properties { property-id: property-id }) err-not-found))
+      (tenancy (unwrap! (map-get? tenancies { property-id: property-id }) err-not-found))
+      (maintenance-id (var-get next-maintenance-id))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get tenant tenancy)) err-unauthorized)
+    (asserts! (get active tenancy) err-not-found)
+    (asserts! (<= priority u3) err-invalid-priority)
+    (asserts! (> priority u0) err-invalid-priority)
+    
+    (map-set maintenance-requests
+      { maintenance-id: maintenance-id }
+      {
+        property-id: property-id,
+        tenant: tx-sender,
+        landlord: (get landlord property),
+        description: description,
+        priority: priority,
+        status: u1,
+        created-at: current-height,
+        updated-at: current-height,
+        completed-at: u0
+      }
+    )
+    (var-set next-maintenance-id (+ maintenance-id u1))
+    (ok maintenance-id)
+  )
+)
+
+(define-public (update-maintenance-status (maintenance-id uint) (new-status uint))
+  (let
+    (
+      (request (unwrap! (map-get? maintenance-requests { maintenance-id: maintenance-id }) err-maintenance-not-found))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get landlord request)) err-unauthorized)
+    (asserts! (<= new-status u4) err-invalid-status)
+    (asserts! (> new-status u0) err-invalid-status)
+    
+    (map-set maintenance-requests
+      { maintenance-id: maintenance-id }
+      (merge request {
+        status: new-status,
+        updated-at: current-height,
+        completed-at: (if (is-eq new-status u4) current-height u0)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-maintenance-request (maintenance-id uint))
+  (map-get? maintenance-requests { maintenance-id: maintenance-id })
+)
+
+(define-read-only (get-maintenance-count)
+  (- (var-get next-maintenance-id) u1)
 )
