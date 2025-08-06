@@ -12,6 +12,13 @@
 (define-constant err-invalid-priority (err u109))
 (define-constant err-invalid-status (err u110))
 
+(define-constant err-review-exists (err u120))
+(define-constant err-tenancy-active (err u121))
+(define-constant err-invalid-rating (err u122))
+(define-constant err-response-exists (err u123))
+
+(define-data-var next-review-id uint u1)
+
 (define-data-var next-property-id uint u1)
 (define-data-var next-payment-id uint u1)
 
@@ -406,4 +413,119 @@
 
 (define-read-only (get-maintenance-count)
   (- (var-get next-maintenance-id) u1)
+)
+
+
+(define-map property-reviews
+  { review-id: uint }
+  {
+    property-id: uint,
+    tenant: principal,
+    landlord: principal,
+    rating: uint,
+    comment: (string-ascii 300),
+    created-at: uint,
+    verified-tenancy: bool
+  }
+)
+
+(define-map landlord-responses
+  { review-id: uint }
+  {
+    response: (string-ascii 300),
+    responded-at: uint
+  }
+)
+
+(define-map tenant-review-status
+  { property-id: uint, tenant: principal }
+  {
+    has-reviewed: bool,
+    review-id: uint
+  }
+)
+
+(define-public (submit-property-review (property-id uint) (rating uint) (comment (string-ascii 300)))
+  (let
+    (
+      (property (unwrap! (map-get? properties { property-id: property-id }) err-not-found))
+      (tenancy (map-get? tenancies { property-id: property-id }))
+      (existing-review (map-get? tenant-review-status { property-id: property-id, tenant: tx-sender }))
+      (review-id (var-get next-review-id))
+      (current-height stacks-block-height)
+    )
+    (asserts! (>= rating u1) err-invalid-rating)
+    (asserts! (<= rating u5) err-invalid-rating)
+    (asserts! (is-none existing-review) err-review-exists)
+    
+    (match tenancy
+      past-tenancy
+      (begin
+        (asserts! (not (get active past-tenancy)) err-tenancy-active)
+        (asserts! (is-eq tx-sender (get tenant past-tenancy)) err-unauthorized)
+        
+        (map-set property-reviews
+          { review-id: review-id }
+          {
+            property-id: property-id,
+            tenant: tx-sender,
+            landlord: (get landlord property),
+            rating: rating,
+            comment: comment,
+            created-at: current-height,
+            verified-tenancy: true
+          }
+        )
+        
+        (map-set tenant-review-status
+          { property-id: property-id, tenant: tx-sender }
+          {
+            has-reviewed: true,
+            review-id: review-id
+          }
+        )
+        
+        (var-set next-review-id (+ review-id u1))
+        (ok review-id)
+      )
+      err-not-found
+    )
+  )
+)
+
+(define-public (respond-to-review (review-id uint) (response (string-ascii 300)))
+  (let
+    (
+      (review (unwrap! (map-get? property-reviews { review-id: review-id }) err-not-found))
+      (existing-response (map-get? landlord-responses { review-id: review-id }))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get landlord review)) err-unauthorized)
+    (asserts! (is-none existing-response) err-response-exists)
+    
+    (map-set landlord-responses
+      { review-id: review-id }
+      {
+        response: response,
+        responded-at: current-height
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-property-review (review-id uint))
+  (map-get? property-reviews { review-id: review-id })
+)
+
+(define-read-only (get-landlord-response (review-id uint))
+  (map-get? landlord-responses { review-id: review-id })
+)
+
+(define-read-only (get-tenant-review-status (property-id uint) (tenant principal))
+  (map-get? tenant-review-status { property-id: property-id, tenant: tenant })
+)
+
+(define-read-only (get-review-count)
+  (- (var-get next-review-id) u1)
 )
