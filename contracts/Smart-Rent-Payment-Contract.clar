@@ -17,6 +17,16 @@
 (define-constant err-invalid-rating (err u122))
 (define-constant err-response-exists (err u123))
 
+(define-constant err-dispute-not-found (err u130))
+(define-constant err-dispute-closed (err u131))
+(define-constant err-mediator-not-found (err u132))
+(define-constant err-already-responded (err u133))
+(define-constant err-insufficient-escrow (err u134))
+(define-constant err-mediator-exists (err u135))
+
+(define-data-var next-dispute-id uint u1)
+(define-data-var next-mediator-id uint u1)
+
 (define-data-var next-review-id uint u1)
 
 (define-data-var next-property-id uint u1)
@@ -528,4 +538,200 @@
 
 (define-read-only (get-review-count)
   (- (var-get next-review-id) u1)
+)
+
+
+(define-map disputes
+  { dispute-id: uint }
+  {
+    property-id: uint,
+    plaintiff: principal,
+    defendant: principal,
+    dispute-type: uint,
+    amount: uint,
+    description: (string-ascii 300),
+    status: uint,
+    mediator: (optional principal),
+    created-at: uint,
+    resolved-at: uint
+  }
+)
+
+(define-map dispute-responses
+  { dispute-id: uint }
+  {
+    response: (string-ascii 300),
+    evidence: (string-ascii 200),
+    responded-at: uint
+  }
+)
+
+(define-map mediators
+  { mediator-id: uint }
+  {
+    mediator: principal,
+    name: (string-ascii 50),
+    disputes-resolved: uint,
+    active: bool,
+    registered-at: uint
+  }
+)
+
+(define-map dispute-escrow
+  { dispute-id: uint }
+  {
+    amount: uint,
+    deposited-by: principal
+  }
+)
+
+(define-public (register-mediator (name (string-ascii 50)))
+  (let
+    (
+      (mediator-id (var-get next-mediator-id))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-none (map-get? mediators { mediator-id: mediator-id })) err-mediator-exists)
+    
+    (map-set mediators
+      { mediator-id: mediator-id }
+      {
+        mediator: tx-sender,
+        name: name,
+        disputes-resolved: u0,
+        active: true,
+        registered-at: current-height
+      }
+    )
+    (var-set next-mediator-id (+ mediator-id u1))
+    (ok mediator-id)
+  )
+)
+
+(define-public (file-dispute (property-id uint) (defendant principal) (dispute-type uint) (amount uint) (description (string-ascii 300)))
+  (let
+    (
+      (property (unwrap! (map-get? properties { property-id: property-id }) err-not-found))
+      (dispute-id (var-get next-dispute-id))
+      (current-height stacks-block-height)
+    )
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (<= dispute-type u4) err-invalid-amount)
+    (asserts! (> dispute-type u0) err-invalid-amount)
+    
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      {
+        property-id: property-id,
+        plaintiff: tx-sender,
+        defendant: defendant,
+        dispute-type: dispute-type,
+        amount: amount,
+        description: description,
+        status: u1,
+        mediator: none,
+        created-at: current-height,
+        resolved-at: u0
+      }
+    )
+    
+    (map-set dispute-escrow
+      { dispute-id: dispute-id }
+      {
+        amount: amount,
+        deposited-by: tx-sender
+      }
+    )
+    
+    (var-set next-dispute-id (+ dispute-id u1))
+    (ok dispute-id)
+  )
+)
+
+(define-public (respond-to-dispute (dispute-id uint) (response (string-ascii 300)) (evidence (string-ascii 200)))
+  (let
+    (
+      (dispute (unwrap! (map-get? disputes { dispute-id: dispute-id }) err-dispute-not-found))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get defendant dispute)) err-unauthorized)
+    (asserts! (is-eq (get status dispute) u1) err-dispute-closed)
+    (asserts! (is-none (map-get? dispute-responses { dispute-id: dispute-id })) err-already-responded)
+    
+    (map-set dispute-responses
+      { dispute-id: dispute-id }
+      {
+        response: response,
+        evidence: evidence,
+        responded-at: current-height
+      }
+    )
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      (merge dispute { status: u2 })
+    )
+    (ok true)
+  )
+)
+
+(define-public (assign-mediator (dispute-id uint) (mediator-principal principal))
+  (let
+    (
+      (dispute (unwrap! (map-get? disputes { dispute-id: dispute-id }) err-dispute-not-found))
+    )
+    (asserts! (is-eq (get status dispute) u2) err-dispute-closed)
+    (asserts! (or (is-eq tx-sender (get plaintiff dispute)) (is-eq tx-sender (get defendant dispute))) err-unauthorized)
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      (merge dispute { mediator: (some mediator-principal), status: u3 })
+    )
+    (ok true)
+  )
+)
+
+(define-public (resolve-dispute (dispute-id uint) (winner-gets-amount uint))
+  (let
+    (
+      (dispute (unwrap! (map-get? disputes { dispute-id: dispute-id }) err-dispute-not-found))
+      (escrow (unwrap! (map-get? dispute-escrow { dispute-id: dispute-id }) err-not-found))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (unwrap! (get mediator dispute) err-mediator-not-found)) err-unauthorized)
+    (asserts! (is-eq (get status dispute) u3) err-dispute-closed)
+    (asserts! (<= winner-gets-amount (get amount escrow)) err-invalid-amount)
+    
+    (if (> winner-gets-amount u0)
+      (try! (as-contract (stx-transfer? winner-gets-amount tx-sender (get plaintiff dispute))))
+      true
+    )
+    
+    (let ((remaining (- (get amount escrow) winner-gets-amount)))
+      (if (> remaining u0)
+        (try! (as-contract (stx-transfer? remaining tx-sender (get defendant dispute))))
+        true
+      )
+    )
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      (merge dispute { status: u4, resolved-at: current-height })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-dispute (dispute-id uint))
+  (map-get? disputes { dispute-id: dispute-id })
+)
+
+(define-read-only (get-dispute-response (dispute-id uint))
+  (map-get? dispute-responses { dispute-id: dispute-id })
+)
+
+(define-read-only (get-mediator-by-id (mediator-id uint))
+  (map-get? mediators { mediator-id: mediator-id })
 )
