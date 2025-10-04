@@ -24,6 +24,13 @@
 (define-constant err-insufficient-escrow (err u134))
 (define-constant err-mediator-exists (err u135))
 
+(define-constant err-proposal-exists (err u140))
+(define-constant err-proposal-not-found (err u141))
+(define-constant err-proposal-expired (err u142))
+(define-constant err-invalid-adjustment (err u143))
+
+(define-data-var next-adjustment-id uint u1)
+
 (define-data-var next-dispute-id uint u1)
 (define-data-var next-mediator-id uint u1)
 
@@ -734,4 +741,107 @@
 
 (define-read-only (get-mediator-by-id (mediator-id uint))
   (map-get? mediators { mediator-id: mediator-id })
+)
+
+(define-map rent-adjustments
+  { adjustment-id: uint }
+  {
+    property-id: uint,
+    landlord: principal,
+    tenant: principal,
+    current-rent: uint,
+    proposed-rent: uint,
+    reason: (string-ascii 200),
+    proposed-at: uint,
+    expires-at: uint,
+    status: uint
+  }
+)
+
+(define-map adjustment-history
+  { property-id: uint, adjustment-id: uint }
+  {
+    old-rent: uint,
+    new-rent: uint,
+    approved-at: uint
+  }
+)
+
+(define-public (propose-rent-adjustment (property-id uint) (new-rent uint) (reason (string-ascii 200)) (expiry-blocks uint))
+  (let
+    (
+      (property (unwrap! (map-get? properties { property-id: property-id }) err-not-found))
+      (tenancy (unwrap! (map-get? tenancies { property-id: property-id }) err-not-found))
+      (adjustment-id (var-get next-adjustment-id))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get landlord property)) err-unauthorized)
+    (asserts! (get active tenancy) err-not-found)
+    (asserts! (> new-rent u0) err-invalid-amount)
+    (asserts! (not (is-eq new-rent (get rent-amount tenancy))) err-invalid-adjustment)
+    
+    (map-set rent-adjustments
+      { adjustment-id: adjustment-id }
+      {
+        property-id: property-id,
+        landlord: tx-sender,
+        tenant: (get tenant tenancy),
+        current-rent: (get rent-amount tenancy),
+        proposed-rent: new-rent,
+        reason: reason,
+        proposed-at: current-height,
+        expires-at: (+ current-height expiry-blocks),
+        status: u1
+      }
+    )
+    (var-set next-adjustment-id (+ adjustment-id u1))
+    (ok adjustment-id)
+  )
+)
+
+(define-public (respond-to-adjustment (adjustment-id uint) (accept bool))
+  (let
+    (
+      (adjustment (unwrap! (map-get? rent-adjustments { adjustment-id: adjustment-id }) err-proposal-not-found))
+      (tenancy (unwrap! (map-get? tenancies { property-id: (get property-id adjustment) }) err-not-found))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get tenant adjustment)) err-unauthorized)
+    (asserts! (is-eq (get status adjustment) u1) err-proposal-expired)
+    (asserts! (< current-height (get expires-at adjustment)) err-proposal-expired)
+    
+    (if accept
+      (begin
+        (map-set tenancies
+          { property-id: (get property-id adjustment) }
+          (merge tenancy { rent-amount: (get proposed-rent adjustment) })
+        )
+        (map-set adjustment-history
+          { property-id: (get property-id adjustment), adjustment-id: adjustment-id }
+          {
+            old-rent: (get current-rent adjustment),
+            new-rent: (get proposed-rent adjustment),
+            approved-at: current-height
+          }
+        )
+        (map-set rent-adjustments
+          { adjustment-id: adjustment-id }
+          (merge adjustment { status: u2 })
+        )
+      )
+      (map-set rent-adjustments
+        { adjustment-id: adjustment-id }
+        (merge adjustment { status: u3 })
+      )
+    )
+    (ok accept)
+  )
+)
+
+(define-read-only (get-rent-adjustment (adjustment-id uint))
+  (map-get? rent-adjustments { adjustment-id: adjustment-id })
+)
+
+(define-read-only (get-adjustment-history (property-id uint) (adjustment-id uint))
+  (map-get? adjustment-history { property-id: property-id, adjustment-id: adjustment-id })
 )
