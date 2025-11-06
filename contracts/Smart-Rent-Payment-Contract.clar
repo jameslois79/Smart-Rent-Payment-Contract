@@ -29,6 +29,11 @@
 (define-constant err-proposal-expired (err u142))
 (define-constant err-invalid-adjustment (err u143))
 
+(define-constant err-reward-pool-empty (err u150))
+(define-constant err-insufficient-rewards (err u151))
+(define-constant err-reward-program-inactive (err u152))
+(define-constant err-no-rewards-earned (err u153))
+
 (define-data-var next-adjustment-id uint u1)
 
 (define-data-var next-dispute-id uint u1)
@@ -844,4 +849,120 @@
 
 (define-read-only (get-adjustment-history (property-id uint) (adjustment-id uint))
   (map-get? adjustment-history { property-id: property-id, adjustment-id: adjustment-id })
+)
+
+(define-map reward-programs
+  { property-id: uint }
+  {
+    active: bool,
+    points-per-payment: uint,
+    pool-balance: uint,
+    total-distributed: uint,
+    created-at: uint
+  }
+)
+
+(define-map tenant-rewards
+  { property-id: uint, tenant: principal }
+  {
+    points-earned: uint,
+    total-claimed: uint,
+    last-reward-date: uint,
+    payment-streak: uint
+  }
+)
+
+(define-public (setup-reward-program (property-id uint) (points-per-payment uint) (initial-pool uint))
+  (let
+    (
+      (property (unwrap! (map-get? properties { property-id: property-id }) err-not-found))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get landlord property)) err-unauthorized)
+    (asserts! (> points-per-payment u0) err-invalid-amount)
+    (asserts! (> initial-pool u0) err-invalid-amount)
+    
+    (try! (stx-transfer? initial-pool tx-sender (as-contract tx-sender)))
+    
+    (map-set reward-programs
+      { property-id: property-id }
+      {
+        active: true,
+        points-per-payment: points-per-payment,
+        pool-balance: initial-pool,
+        total-distributed: u0,
+        created-at: current-height
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (award-loyalty-points (property-id uint) (tenant principal))
+  (let
+    (
+      (program (unwrap! (map-get? reward-programs { property-id: property-id }) err-not-found))
+      (rewards (default-to
+        { points-earned: u0, total-claimed: u0, last-reward-date: u0, payment-streak: u0 }
+        (map-get? tenant-rewards { property-id: property-id, tenant: tenant })
+      ))
+      (current-height stacks-block-height)
+      (new-streak (+ (get payment-streak rewards) u1))
+      (bonus-multiplier (if (>= new-streak u6) u2 u1))
+      (points-to-award (* (get points-per-payment program) bonus-multiplier))
+    )
+    (asserts! (get active program) err-reward-program-inactive)
+    
+    (map-set tenant-rewards
+      { property-id: property-id, tenant: tenant }
+      {
+        points-earned: (+ (get points-earned rewards) points-to-award),
+        total-claimed: (get total-claimed rewards),
+        last-reward-date: current-height,
+        payment-streak: new-streak
+      }
+    )
+    (ok points-to-award)
+  )
+)
+
+(define-public (claim-rewards (property-id uint))
+  (let
+    (
+      (program (unwrap! (map-get? reward-programs { property-id: property-id }) err-not-found))
+      (rewards (unwrap! (map-get? tenant-rewards { property-id: property-id, tenant: tx-sender }) err-not-found))
+      (points (get points-earned rewards))
+      (current-height stacks-block-height)
+    )
+    (asserts! (get active program) err-reward-program-inactive)
+    (asserts! (> points u0) err-no-rewards-earned)
+    (asserts! (>= (get pool-balance program) points) err-insufficient-rewards)
+    
+    (try! (as-contract (stx-transfer? points tx-sender tx-sender)))
+    
+    (map-set tenant-rewards
+      { property-id: property-id, tenant: tx-sender }
+      (merge rewards {
+        points-earned: u0,
+        total-claimed: (+ (get total-claimed rewards) points)
+      })
+    )
+    
+    (map-set reward-programs
+      { property-id: property-id }
+      (merge program {
+        pool-balance: (- (get pool-balance program) points),
+        total-distributed: (+ (get total-distributed program) points)
+      })
+    )
+    (ok points)
+  )
+)
+
+(define-read-only (get-reward-program (property-id uint))
+  (map-get? reward-programs { property-id: property-id })
+)
+
+(define-read-only (get-tenant-rewards (property-id uint) (tenant principal))
+  (map-get? tenant-rewards { property-id: property-id, tenant: tenant })
 )
